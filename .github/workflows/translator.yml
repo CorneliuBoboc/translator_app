@@ -1,67 +1,156 @@
-name: Text Translator (EN→RO)
+name: Translate Text File
+
 on:
   workflow_dispatch:
-    inputs:
-      text_to_translate:
-        description: 'Text to translate (English to Romanian)'
-        required: true
-      chunk_size:
-        description: 'Characters per chunk (default: 4000)'
-        default: '4000'
-        required: false
 
 jobs:
   translate:
     runs-on: ubuntu-latest
-    timeout-minutes: 360  # 6-hour max (free tier)
+    
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
-          python-version: '3.10'
+          python-version: '3.11'
 
-      - name: Install dependencies
-        run: pip install deep-translator tqdm
-
-      - name: Write input to file
+      - name: Install Python dependencies
         run: |
-          cat << 'EOF' > input.txt
-          ${{ github.event.inputs.text_to_translate }}
-          EOF
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          pip install libretranslate
 
-      - name: Chunked translation
+      - name: Start LibreTranslate service
         run: |
-          python3 -c "
-          from deep_translator import GoogleTranslator
-          from tqdm import tqdm
-          import os
+          libretranslate --host 0.0.0.0 --port 5000 --load-only en,ro &
+          LIBRETRANSLATE_PID=$!
+          echo "LIBRETRANSLATE_PID=$LIBRETRANSLATE_PID" >> $GITHUB_ENV
+          
+          # Wait for service to be ready with timeout
+          echo "Waiting for LibreTranslate to start..."
+          for i in {1..30}; do
+            if curl -f http://localhost:5000/languages > /dev/null 2>&1; then
+              echo "LibreTranslate is ready!"
+              break
+            fi
+            echo "Attempt $i/30: LibreTranslate not ready yet, waiting..."
+            sleep 5
+          done
+          
+          # Final check
+          if ! curl -f http://localhost:5000/languages > /dev/null 2>&1; then
+            echo "LibreTranslate failed to start properly"
+            exit 1
+          fi
 
-          CHUNK_SIZE = int(os.environ.get('CHUNK_SIZE', 4000))
-          translator = GoogleTranslator(source='en', target='ro')
+      - name: Create en.txt if it doesn't exist
+        run: |
+          if [ ! -f en.txt ]; then
+            echo "Creating sample en.txt file..."
+            echo "The rain in Spain is mainly in the plain." >en.txt
+            echo "Sample en.txt created."
+          fi
 
-          with open('input.txt', 'r') as f:
-              text = f.read()
+      - name: Show input file contents
+        run: |
+          echo "Contents of en.txt:"
+          echo "===================="
+          cat en.txt
+          echo "===================="
+          echo "File size: $(wc -c < en.txt) bytes"
 
-          chunks = [text[i:i+CHUNK_SIZE] for i in range(0, len(text), CHUNK_SIZE)]
+      - name: Run translation
+        run: |
+          echo "Preprocessing file"
+          #sh prep.sh
+          echo "Starting translation..."
+          python app.py -o ro.txt en.txt
+          
+          echo "Translation completed. Output file contents:"
+          echo "============================================"
+          cat ro.txt
+          echo "============================================"
 
-          translated = []
-          for chunk in tqdm(chunks):
-              try:
-                  translated.append(translator.translate(chunk))
-              except Exception as e:
-                  #print(f'::error::Chunk failed: {str(e)}')
-                  translated.append(f'[TRANSLATION ERROR] {chunk}')
+      - name: Verify translation output
+        run: |
+          if [ -f ro.txt ]; then
+            echo "✓ Translation successful!"
+            echo "Input file size: $(wc -c < en.txt) bytes"
+            echo "Output file size: $(wc -c < ro.txt) bytes"
+            echo "Input lines: $(wc -l < en.txt)"
+            echo "Output lines: $(wc -l < ro.txt)"
+          else
+            echo "✗ Translation failed - ro.txt not found"
+            exit 1
+          fi
 
-          with open('translated.txt', 'w') as f:
-              f.write(''.join(translated))
-          "
-        env:
-          CHUNK_SIZE: ${{ github.event.inputs.chunk_size || 4000 }}
+      - name: Stop LibreTranslate service
+        if: always()
+        run: |
+          if [ -n "$LIBRETRANSLATE_PID" ]; then
+            kill $LIBRETRANSLATE_PID || true
+          fi
 
-      - name: Upload result
+      - name: Upload translation artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: translated_result
-          path: translated.txt
+          name: translated-files
+          path: |
+            en.txt
+            ro.txt
+          retention-days: 30
+
+      - name: Create translation summary
+        run: |
+          echo "# Translation Summary" > translation-summary.md
+          echo "" >> translation-summary.md
+          echo "**Date:** $(date)" >> translation-summary.md
+          echo "**Input file:** en.txt" >> translation-summary.md
+          echo "**Output file:** ro.txt" >> translation-summary.md
+          echo "**Input size:** $(wc -c < en.txt) bytes" >> translation-summary.md
+          echo "**Output size:** $(wc -c < ro.txt) bytes" >> translation-summary.md
+          echo "**Lines translated:** $(wc -l < en.txt)" >> translation-summary.md
+          echo "" >> translation-summary.md
+          echo "## Translation Preview" >> translation-summary.md
+          echo "" >> translation-summary.md
+          echo "### English (first 200 characters):" >> translation-summary.md
+          echo '```' >> translation-summary.md
+          head -c 200 en.txt >> translation-summary.md
+          echo "" >> translation-summary.md
+          echo '```' >> translation-summary.md
+          echo "" >> translation-summary.md
+          echo "### Romanian (first 200 characters):" >> translation-summary.md
+          echo '```' >> translation-summary.md
+          head -c 200 ro.txt >> translation-summary.md
+          echo "" >> translation-summary.md
+          echo '```' >> translation-summary.md
+
+      - name: Upload summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: translation-summary
+          path: translation-summary.md
+          retention-days: 30
+
+      - name: Display job summary
+        run: |
+          echo "## 🌍 Translation Job Completed Successfully! 🎉" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Metric | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Input file | \`en.txt\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Output file | \`ro.txt\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Input size | $(wc -c < en.txt) bytes |" >> $GITHUB_STEP_SUMMARY
+          echo "| Output size | $(wc -c < ro.txt) bytes |" >> $GITHUB_STEP_SUMMARY
+          echo "| Lines processed | $(wc -l < en.txt) |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📁 Artifacts Generated:" >> $GITHUB_STEP_SUMMARY
+          echo "- **translated-files**: Contains both \`en.txt\` and \`ro.txt\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **translation-summary**: Detailed markdown summary with preview" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 🔗 Download Links:" >> $GITHUB_STEP_SUMMARY
+          echo "The translated files are available as workflow artifacts and can be downloaded from the Actions tab." >> $GITHUB_STEP_SUMMARY
